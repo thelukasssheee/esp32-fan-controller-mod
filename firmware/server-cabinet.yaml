@@ -1,0 +1,110 @@
+substitutions:
+  device_name: server-cabinet
+  friendly_name: "Server Cabinet Fan Controller"
+  # Device-specific (see below)
+  sensor_timeout_ms: "60000"
+  # Probe ROM addresses (assigned by hand-warming test, 2026-12-21)
+  addr_bottom: "0x0000000676C12128"  # J9   room / outside, below the cabinet
+  addr_top: "0x5100000677DD1328"  # J10  cabinet top, in the airflow
+  addr_mid: "0xFA000006775E4328"  # J11  cabinet top, next to the airflow
+  # Calibration offsets in K (ice bath 2026-12-21, measurements/ds18b20-calibration-2026-12-21.csv).
+  # Valid for exactly these probes – set to 0 and recalibrate after replacing a probe.
+  offset_bottom: "-0.31"
+  offset_top: "-0.19"
+  offset_mid: "-0.20"
+  # Fans: Arctic P14 Pro PST on all channels (measured curve,
+  # measurements/fan-curve-p14-pro.csv: 50 % ≈ 1375 rpm, 100 % ≈ 2460 rpm).
+  # Fan test after boot: 50 %, ±20 % allowed. In daisy chains only ONE fan
+  # provides the tach signal.
+  srv_test_pwm: "50"
+  srv_test_rpm_min: "1100"
+  srv_test_rpm_max: "1650"
+  # Strapping pins checked for THIS device → warning off:
+  #   GPIO0 = only button SW1 to GND (no ext. pull-down, high at boot)
+  #   GPIO2 = only LED D3 + 470 Ω to GND (boot level low/floating is fine)
+  strapping_checked: "true"
+
+esphome:
+  name: esp-${device_name}
+  friendly_name: ${friendly_name}
+  includes:
+    - common/fanctl.h
+  on_boot:
+    priority: -100
+    then:
+      - script.execute: sync_led
+
+# Board: ESP32 DevKitC V4 on esp32-fan-controller_mod2mm_2oz
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+# Enable logging
+logger:
+  level: INFO
+  #level: DEBUG
+
+# Enable Home Assistant API
+api:
+  encryption:
+    key: !secret server_cabinet_api_key
+
+# Not yet at its final site: web UI deliberately OPEN (no login,
+# plain HTTP) incl. firmware upload in the browser.
+# Close before permanent operation:
+# remove web_server + "platform: web_server".
+web_server:
+  port: 80
+  version: 3
+  local: true
+
+# ESPHome OTA is encrypted with the API key; the browser upload via
+# web_server is NOT (that is why ESPHome warns during the build).
+ota:
+  - platform: esphome
+    encryption: {}
+  - platform: web_server
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  min_auth_mode: WPA2
+  # Enable fallback hotspot (captive portal) in case wifi connection fails
+  ap:
+    ssid: esp-${device_name}
+    password: !secret wifi_fallback_password
+
+captive_portal:
+
+
+##########################################################################################################
+# Device Specific Configuration – Server Cabinet Fan Controller (V2)
+#   Board:    esp32-fan-controller_mod2mm_2oz (2N7000 PWM mod, PWM inverted)
+#   Based on: https://github.com/merlindorin/esp32-fan-controller
+#   Channels: J3 (K1)  free (PV cooling moved to V3 on 2026-12-23, pv-inverters.yaml)
+#             J4 (K2)  cabinet bottom, 2 fans                  ┐
+#             J5 (K3)  cabinet top, single fan                 ├ server-cascade.yaml
+#             J6 (K4)  cabinet top, group of 5                 ┘
+#   Probes:   J9..J11 (J8 free) are wired in parallel on one bus – identified ONLY by
+#             ROM address (substitutions above). Until all are set: fail-safe 100 %.
+##########################################################################################################
+
+packages:
+  diagnostics: !include common/diagnostics.yaml   # status, Wi-Fi, uptime, version, IP, restart
+  board: !include common/board.yaml
+  server: !include common/server-cascade.yaml
+
+# Yellow LED: blinking = fault (probe/fan test/rpm) or fail-safe,
+#             on = automatic, off = manual. Button short: auto ↔ manual. ≥ 3 s: restart.
+script:
+  - id: sync_led
+    then:
+      - lambda: |-
+          bool on;
+          if (id(srv_failsafe) || id(srv_problem)) on = id(led_phase) = !id(led_phase);
+          else on = id(server_auto).state;
+          if (on) id(status_led_out).turn_on(); else id(status_led_out).turn_off();
+  - id: toggle_auto
+    then:
+      - switch.toggle: server_auto

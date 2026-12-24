@@ -1,0 +1,426 @@
+# =============================================================================
+#  PV cooling: one channel, one probe
+#
+#  Can be included several times (V3: two inverters) via include vars:
+#    inv_roof: !include { file: common/pv-channel.yaml,
+#                        vars: { k: roof, inv_pwm_pin: GPIO32, ... } }
+#    k = channel tag, prefix of all IDs (default "inv" for a single channel:
+#        inv_auto, inv_error, temp_inv, fan_inv …). Do not change lightly:
+#        stored values of globals are tied to the ID.
+#
+#  Expects substitutions in the main YAML (or as vars per channel):
+#    inv_pwm_pin, inv_tach_pin   GPIOs of the channel used
+#    addr_inv                   ROM address of the probe; 0x0 = automatic,
+#                              only works with exactly ONE probe on the bus
+#    sensor_timeout_ms         no valid reading → fail-safe 100 %
+#    offset_inv                 optional: calibration offset of the probe in K (default 0)
+#    inv_prefix                 optional: name prefix of the entities incl. space
+#                              (default ""; HA shows the device name in front anyway)
+#  Optional (defaults below, override per device from the fan curve):
+#    inv_test_pwm, inv_test_rpm_min, inv_test_rpm_max, inv_test_duration_ms, inv_test_from_ms,
+#    inv_norpm_ms
+#
+#  Curve (adjustable in HA under "Configuration"):
+#    T < T1 − hysteresis      → off
+#    T ≥ T1                   → start PWM (10 %, fixed), linear up to 100 % at T2
+#
+#  In HA: Temperature, Fan Speed, Automatic, Fan (slider 0–100 %;
+#  moving it turns automatic off, in automatic it follows the actual value),
+#  Start Fan Test, T1 - Fan On, T2 - Fan Full, Hysteresis,
+#  Fan Limit, Fault + Fault Status (diagnostic).
+#  Internal: Status (log), Temperature Probe Fault (shown in Fault Status), Start PWM.
+#
+#  Fan Limit (30–100 %, default 70 %): physical upper limit. All
+#  values (automatic, fail-safe, manual) are mapped: up to 10 % unchanged,
+#  100 % → limit, linear in between. Slider/curve show the logical values,
+#  the real speed is shown by "Fan Speed". Fan test: test PWM at most
+#  = limit (expected range scaled). ESP off → hardware 100 %.
+#  Device-specific settings (e.g. sub-device, sorting) via !extend in the main YAML.
+#
+#  Fan test (after every boot and by button):
+#    inv_test_pwm for inv_test_duration_ms (23 s), then check the speed: mean of the
+#    rpm readings from inv_test_from_ms on (13 s = 8 s settling + 5 s window,
+#    so only readings taken fully at test PWM; always 2 readings)
+#    within inv_test_rpm_min…max → OK, else fault (kept until the next
+#    successful test). Always back to automatic afterwards.
+#
+#  Status: Starting · Fan test running · Off · Controlling · Manual · Fail-Safe 100 %
+#  "Fault" (on/off, diagnostic) + "Fault Status" (short description, else
+#  "OK"): Probe missing · Fan test failed (… rpm) · Fan not spinning
+#  Fault causes (trigger fail-safe in automatic):
+#    - temperature probe without valid reading (from 30 s after boot)
+#    - fan test failed
+#    - setpoint ≥ start PWM, but no rpm for inv_norpm_ms
+#  Fail-safe: in automatic, ANY fault → 100 % (no ramp). In manual mode the
+#  slider value always applies, even with a fault (only LED/flag report it).
+#  Hardware: ESP off/crash/boot → gate pull-down → fans 100 %.
+#  Yellow LED (sync_led in the main YAML): fault → blinking, automatic → on,
+#  manual → off. IDs with channel tag: ${k}_error, ${k}_auto.
+# =============================================================================
+
+# Default channel tag if no vars: { k: … } is passed
+defaults:
+  k: inv
+
+substitutions:
+  # Defaults – the main YAML overrides them with the values of its fans
+  inv_test_pwm: "50"
+  inv_test_rpm_min: "300"
+  inv_test_rpm_max: "3000"
+  inv_test_duration_ms: "23000"   # 13 s + 2 × 5 s window
+  inv_test_from_ms: "13000"      # 8 s settling + 5 s window (= rpm update_interval)
+  inv_norpm_ms: "20000"
+  # Prefix of all entity names. Do not change lightly: new name = new
+  # entity in HA, and stored settings fall back to their defaults.
+  inv_prefix: ""
+  offset_inv: "0.0"            # calibration offset of the probe in K
+
+globals:
+  - id: ${k}_temp_last_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: ${k}_cur
+    type: float
+    initial_value: "0"
+  - id: ${k}_on
+    type: bool
+    initial_value: "false"
+  # Manual setpoint, survives restarts (only written on manual change)
+  - id: ${k}_manual_saved
+    type: float
+    restore_value: true
+    initial_value: "0"
+  # true = automatic active, but no valid reading → fans 100 %
+  - id: ${k}_failsafe
+    type: bool
+    initial_value: "false"
+  # Combined fault for LED and HA
+  - id: ${k}_error
+    type: bool
+    initial_value: "false"
+  # Fan test: starts automatically after every boot
+  - id: ${k}_test_active
+    type: bool
+    initial_value: "true"
+  - id: ${k}_test_start
+    type: uint32_t
+    initial_value: "0"
+  - id: ${k}_test_failed
+    type: bool
+    initial_value: "false"
+  - id: ${k}_test_rpm
+    type: float
+    initial_value: "0"
+  # Sum/count of the valid rpm readings in the test window
+  - id: ${k}_test_sum
+    type: float
+    initial_value: "0"
+  - id: ${k}_test_n
+    type: int
+    initial_value: "0"
+  # "No rpm despite setpoint"
+  - id: ${k}_norpm_since
+    type: uint32_t
+    initial_value: "0"
+  - id: ${k}_norpm
+    type: bool
+    initial_value: "false"
+
+output:
+  # 25 kHz, inverted because of the 2N7000 (GPIO high → FET on → PWM pin low)
+  - platform: ledc
+    id: ${k}_pwm
+    pin: ${inv_pwm_pin}
+    frequency: 25000Hz
+    inverted: true
+
+fan:
+  # Internal: drives the PWM output. Controlled in HA via "Fan" (number).
+  - platform: speed
+    output: ${k}_pwm
+    name: "${inv_prefix}Fan"
+    id: fan_${k}
+    internal: true
+
+sensor:
+  - platform: dallas_temp
+    name: "${inv_prefix}Temperature"
+    id: temp_${k}
+    address: ${addr_inv}
+    update_interval: 10s
+    filters:
+      - offset: ${offset_inv}   # calibration
+    on_value:
+      then:
+        - lambda: if (!isnan(x)) id(${k}_temp_last_ms) = millis();
+
+  # Only ONE fan of the chain provides tach. 2 pulses/revolution.
+  - platform: pulse_counter
+    pin: { number: "${inv_tach_pin}", mode: { input: true } }
+    name: "${inv_prefix}Fan Speed"
+    id: ${k}_rpm
+    unit_of_measurement: "RPM"
+    accuracy_decimals: 0
+    update_interval: 5s   # = window in inv_test_from_ms
+    filters: [multiply: 0.5]
+    on_value:
+      then:
+        - lambda: |-
+            if (id(${k}_test_active) &&
+                fanctl::test_sample_ok(id(${k}_test_start), millis(), ${inv_test_from_ms}, ${inv_test_duration_ms}))
+              fanctl::test_sample_add(id(${k}_test_sum), id(${k}_test_n), x);
+
+binary_sensor:
+  - platform: template
+    name: "${inv_prefix}Temperature Probe Fault"
+    id: ${k}_probe_fault
+    internal: true   # shown in Fehlerstatus
+    device_class: problem
+    entity_category: diagnostic
+    lambda: |-
+      return !id(temp_${k}).has_state() || isnan(id(temp_${k}).state) ||
+             (millis() - id(${k}_temp_last_ms)) > ${sensor_timeout_ms};
+  - platform: template
+    name: "${inv_prefix}Fault"
+    id: ${k}_fault
+    device_class: problem
+    entity_category: diagnostic
+    lambda: return id(${k}_error);
+
+text_sensor:
+  - platform: template
+    name: "${inv_prefix}Status"
+    id: ${k}_status
+    internal: true   # operating state only in the log
+    icon: mdi:fan-auto
+    update_interval: never
+  - platform: template
+    name: "${inv_prefix}Fault Status"
+    id: ${k}_fault_text
+    icon: mdi:alert-circle-outline
+    entity_category: diagnostic
+    update_interval: never
+
+button:
+  - platform: template
+    name: "${inv_prefix}Start Fan Test"
+    id: ${k}_test_button
+    icon: mdi:fan-alert
+    on_press:
+      - lambda: |-
+          id(${k}_test_start) = 0;
+          id(${k}_test_active) = true;
+
+number:
+  - platform: template
+    name: "${inv_prefix}Fan"
+    id: ${k}_manual
+    icon: mdi:fan
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 100
+    step: 1
+    mode: slider
+    initial_value: 0
+    restore_value: false
+    optimistic: true
+    set_action:
+      # Moving it = manual change → first turn automatic off (its action
+      # takes over the actual value), THEN store the chosen value
+      - if:
+          condition:
+            switch.is_on: ${k}_auto
+          then:
+            - switch.turn_off: ${k}_auto
+      - lambda: id(${k}_manual_saved) = x;
+  - platform: template
+    name: "${inv_prefix}T1 - Fan On"
+    id: ${k}_t_on
+    entity_category: config
+    icon: mdi:thermometer-chevron-up
+    unit_of_measurement: "°C"
+    min_value: 15
+    max_value: 80
+    step: 0.5
+    initial_value: 18   # field-tested start value (2026-12-22)
+    restore_value: true
+    optimistic: true
+    mode: box
+  - platform: template
+    name: "${inv_prefix}T2 - Fan Full"
+    id: ${k}_t_full
+    entity_category: config
+    icon: mdi:thermometer-high
+    unit_of_measurement: "°C"
+    min_value: 20
+    max_value: 90
+    step: 0.5
+    initial_value: 55
+    restore_value: true
+    optimistic: true
+    mode: box
+  - platform: template
+    name: "${inv_prefix}Hysteresis"
+    id: ${k}_hyst
+    entity_category: config
+    icon: mdi:arrow-expand-vertical
+    unit_of_measurement: "K"
+    min_value: 0.5
+    max_value: 10
+    step: 0.5
+    initial_value: 2   # field-tested start value (2026-12-22)
+    restore_value: true
+    optimistic: true
+    mode: box
+  - platform: template
+    name: "${inv_prefix}Fan Limit"
+    id: ${k}_limit
+    entity_category: config
+    icon: mdi:fan-speed-3
+    unit_of_measurement: "%"
+    min_value: 30      # below this, cooling would be practically off
+    max_value: 100
+    step: 5
+    initial_value: 70
+    restore_value: true
+    optimistic: true
+    mode: box
+  - platform: template
+    name: "${inv_prefix}Start PWM"
+    id: ${k}_min_pwm
+    internal: true   # fan property, fixed
+    entity_category: config
+    icon: mdi:fan-speed-1
+    unit_of_measurement: "%"
+    min_value: 5
+    max_value: 100
+    step: 1
+    # Arctic P14 Pro PST (chain of 3): all start from 8 %, stop ≤ 4–6 %
+    # → 10 % = 8 % + margin. Measurement: measurements/fan-curve-p14-pro.csv
+    initial_value: 10
+    restore_value: true
+    optimistic: true
+    mode: box
+
+switch:
+  - platform: template
+    name: "${inv_prefix}Automatic"
+    id: ${k}_auto
+    icon: mdi:fan-auto
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    turn_on_action:
+      - script.execute: sync_led
+    turn_off_action:
+      # Switch to manual: take over the current speed (no jump)
+      - lambda: id(${k}_manual_saved) = std::round(id(${k}_cur));
+      - script.execute: sync_led
+
+interval:
+  - interval: 1s
+    then:
+      - lambda: |-
+          const uint32_t now = millis();
+          float t = id(temp_${k}).state;
+          if (!id(temp_${k}).has_state() || (now - id(${k}_temp_last_ms)) > ${sensor_timeout_ms}) t = NAN;
+          const float rpm = id(${k}_rpm).has_state() ? id(${k}_rpm).state : NAN;
+
+          // ---- Determine faults first (based on the setpoint of the last tick) ----
+          // No rpm despite setpoint ≥ start PWM
+          const bool should_spin = !id(${k}_test_active) && id(${k}_cur) >= id(${k}_min_pwm).state;
+          if (should_spin && (isnan(rpm) || rpm < 1.0f)) {
+            if (id(${k}_norpm_since) == 0) id(${k}_norpm_since) = now;
+            id(${k}_norpm) = (now - id(${k}_norpm_since)) > ${inv_norpm_ms};
+          } else {
+            id(${k}_norpm_since) = 0;
+            id(${k}_norpm) = false;
+          }
+          const bool e_probe = isnan(t) && now > 30000;   // 30 s start-up time
+          id(${k}_error) = e_probe || id(${k}_test_failed) || id(${k}_norpm);
+
+          std::string reason;
+          // Short; the expected rpm range is in the log
+          if (e_probe) reason = "Probe missing";
+          if (id(${k}_test_failed)) {
+            char b[64];
+            snprintf(b, sizeof(b), "Fan test failed (%.0f rpm)", id(${k}_test_rpm));
+            if (!reason.empty()) reason += " · ";
+            reason += b;
+          }
+          if (id(${k}_norpm) && !id(${k}_test_failed)) {   // else duplicated (both 0 rpm)
+            if (!reason.empty()) reason += " · ";
+            reason += "Fan not spinning";
+          }
+          if (reason.empty()) reason = "OK";
+
+          // ---- Control ----
+          float target;
+          std::string s;
+          const fanctl::TestPlan tp = fanctl::test_plan(${inv_test_pwm}, ${inv_test_rpm_min},
+                                                        ${inv_test_rpm_max}, id(${k}_limit).state);
+          if (id(${k}_test_active)) {
+            // Fan test
+            if (id(${k}_test_start) == 0) {
+              id(${k}_test_start) = now ? now : 1;
+              id(${k}_test_sum) = 0;
+              id(${k}_test_n) = 0;
+              ESP_LOGI("${k}", "Fan test started: %.0f %% for %d s", tp.pwm, ${inv_test_duration_ms} / 1000);
+            }
+            target = ${inv_test_pwm};
+            id(${k}_cur) = target;
+            s = "Fan test running";
+            if (now - id(${k}_test_start) >= ${inv_test_duration_ms}) {
+              // Mean of the readings taken fully at test PWM
+              const float t_rpm = fanctl::test_mean(id(${k}_test_sum), id(${k}_test_n));
+              const bool ok = !isnan(t_rpm) && t_rpm >= tp.rpm_min && t_rpm <= tp.rpm_max;
+              id(${k}_test_rpm) = isnan(t_rpm) ? 0.0f : t_rpm;
+              id(${k}_test_failed) = !ok;
+              id(${k}_test_active) = false;
+              if (ok) ESP_LOGI("${k}", "Fan test OK: %.0f rpm (mean of %d readings)", id(${k}_test_rpm), id(${k}_test_n));
+              else    ESP_LOGW("${k}", "Fan test FAILED: %.0f rpm (expected %.0f–%.0f)",
+                               id(${k}_test_rpm), tp.rpm_min, tp.rpm_max);
+              // After the test always back to automatic
+              if (!id(${k}_auto).state) id(${k}_auto).turn_on();
+            }
+          } else if (!id(${k}_auto).state) {
+            // Manual: slider value always applies – even with a fault (only LED/flag report it)
+            target = id(${k}_manual_saved);
+            id(${k}_cur) = target;
+            s = "Manual";
+            if (!id(${k}_manual).has_state() || id(${k}_manual).state != target)
+              id(${k}_manual).publish_state(target);
+          } else if (id(${k}_error) || isnan(t)) {
+            // Automatic with fault (or probe without value yet) → fail-safe 100 %, no ramp
+            target = 100.0f;
+            id(${k}_cur) = target;
+            s = id(${k}_error) ? "Fail-Safe 100 %" : "Starting";
+            if (id(${k}_manual).state != 100.0f) id(${k}_manual).publish_state(100.0f);
+          } else {
+            // Automatic, normal
+            fanctl::InvState st;
+            st.on = id(${k}_on);
+            target = fanctl::inv_target(t, id(${k}_t_on).state, id(${k}_t_full).state,
+                                       id(${k}_hyst).state, id(${k}_min_pwm).state, st);
+            id(${k}_on) = st.on;
+            // Ramp: max. 2 %/s up and 0.5 %/s down
+            id(${k}_cur) = fanctl::ramp(id(${k}_cur), target, 2.0f, 0.5f, 1.0f);
+            s = st.on ? "Controlling" : "Off";
+            // Slider follows the actual value → no jump when switching to manual
+            const float actual_rounded = std::round(id(${k}_cur));
+            if (!id(${k}_manual).has_state() || id(${k}_manual).state != actual_rounded)
+              id(${k}_manual).publish_state(actual_rounded);
+          }
+          id(${k}_failsafe) = id(${k}_auto).state && !id(${k}_test_active) && (id(${k}_error) || isnan(t));
+
+          // Output: test PWM during the test, else mapped through the fan limit
+          const float phys = id(${k}_test_active) ? tp.pwm : fanctl::limit_map(id(${k}_cur), id(${k}_limit).state);
+          fanctl::apply_fan(id(fan_${k}), phys);
+
+          if (id(${k}_fault_text).state != reason) {
+            if (reason != "OK") ESP_LOGW("${k}", "Fault: %s", reason.c_str());
+            id(${k}_fault_text).publish_state(reason);
+          }
+          if (id(${k}_status).state != s) {
+            ESP_LOGI("${k}", "%s (T=%.1f°C, target %.0f%% → PWM %.0f%%)", s.c_str(), t, target, phys);
+            id(${k}_status).publish_state(s);
+          }

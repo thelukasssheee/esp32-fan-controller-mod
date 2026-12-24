@@ -1,0 +1,68 @@
+# =============================================================================
+#  Board esp32-fan-controller_mod2mm_2oz – hardware shared by all devices
+#  (included via `packages:`; Wi-Fi/API/OTA/logger live in the main YAML)
+#
+#  Expected in the main YAML:
+#    script IDs: sync_led    LED state, called every 500 ms
+#                            (fail-safe → blinking, automatic → on, else off;
+#                            blink phase in led_phase)
+#                toggle_auto button short press
+#    packages:   diagnostics (common/diagnostics.yaml) – provides restart_button
+# =============================================================================
+
+# Strapping warning for GPIO0 (SW1) / GPIO2 (LED D3) is ON by default.
+# Only a device whose build has been checked turns it off in its own YAML:
+#   substitutions: strapping_checked: "true"
+substitutions:
+  strapping_checked: "false"
+
+# All DS18B20 (J8..J11) on the same bus at GPIO23, 4k7 pull-up R9.
+one_wire:
+  - platform: gpio
+    pin: GPIO23
+
+globals:
+  - id: led_phase
+    type: bool
+    initial_value: "false"
+
+interval:
+  # LED tick: 500 ms → blinking at 1 Hz in fail-safe
+  - interval: 500ms
+    then:
+      - script.execute: sync_led
+
+output:
+  # Yellow LED D3 (R6 470 Ω): on = automatic, off = manual, blinking = fail-safe
+  - platform: gpio
+    id: status_led_out
+    pin:
+      number: GPIO2
+      # Strapping pin – warning only off if the device allows it
+      ignore_strapping_warning: ${strapping_checked}
+
+# Restart button (id: restart_button) and status come from common/diagnostics.yaml
+binary_sensor:
+  # SW1 on GPIO0 (strapping pin – do not hold it while booting!)
+  # Short: automatic on/off (all zones). ≥ 3 s: restart.
+  - platform: gpio
+    name: "Button"
+    id: user_button
+    internal: true   # acts locally, not needed in HA
+    pin:
+      number: GPIO0
+      mode:
+        input: true
+        pullup: true
+      inverted: true
+      # Strapping pin – warning only off if the device allows it
+      ignore_strapping_warning: ${strapping_checked}
+    on_click:
+      - min_length: 50ms
+        max_length: 800ms
+        then:
+          - script.execute: toggle_auto
+      - min_length: 3s
+        max_length: 10s
+        then:
+          - button.press: restart_button

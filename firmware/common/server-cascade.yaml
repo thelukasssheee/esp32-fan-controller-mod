@@ -1,0 +1,577 @@
+# =============================================================================
+#  Server cabinet: 3 probes → inside temperature → 3-stage cascade
+#
+#  Channels (fixed, version 2):
+#    J6 (K4)  GPIO26 / tach GPIO36   top, group of 5 (daisy chain)
+#    J5 (K3)  GPIO25 / tach GPIO39   top, single fan (6th fan of the array)
+#    J4 (K2)  GPIO33 / tach GPIO34   bottom, 2 fans (intake, switched in)
+#    (J3 / K1 free – PV cooling runs on V3 since 2026-12-23)
+#
+#  Probes (ROM addresses as substitutions addr_bottom / addr_top / addr_mid):
+#    Bottom (addr_bottom)  below the cabinet / room            (terminal J9)
+#    Top    (addr_top)     top of the cabinet, in the exhaust  (terminal J10)
+#    Mid    (addr_mid)     top of the cabinet, off the airflow (terminal J11)
+#  In HA: "Temperature Top/Mid/Bottom (Room)" (docs: T_top/T_mid/T_bottom).
+#
+#  All entities belong directly to the device (no sub-devices). Names therefore
+#  WITHOUT prefix (HA puts the device name in front).
+#
+#  Expects substitutions in the main YAML:
+#    addr_bottom, addr_top, addr_mid, sensor_timeout_ms
+#  Optional (defaults below):
+#    offset_bottom/_luftstrom/_neben   calibration offsets in K
+#    srv_test_pwm, srv_test_rpm_min, srv_test_rpm_max, srv_test_duration_ms, srv_test_from_ms,
+#    srv_norpm_ms                    fan test, checked per channel
+#    srv_start_pwm, srv_all_min_on_s,
+#    srv_ramp_up, srv_ramp_down      fixed control parameters (not in HA)
+#
+#  Sequence (math in common/fanctl.h, host tests in test/):
+#    T_inside = max(Top, Mid); T_bottom (room) is display only.
+#    Adjustable in HA: "T1 - Fan On" (28 °C), "T2 - Switch Fans" (32 °C),
+#    "T3 - Fans Full" (45 °C), "Hysteresis" (3 K, applies to both off thresholds).
+#      T < T1                    off (off again only below T1 − hysteresis)
+#      T1 … T2                   single top fan only, 10 % → "T2 - Single Fan Max" (40 %)
+#      from T2                   all fans (group, single, bottom) in
+#                                sync, "T2 - All Fans Start" (10 %) → 100 % at T3;
+#                                (Cybenetics: 6 × 10 % ≈ 186 m³/h > 1 × 100 % ≈ 176 m³/h)
+#                                back only below T2 − hysteresis and after
+#                                at least 5 min
+#    Ramps: up 2 %/s, down 0.5 %/s.
+#
+#  Controls in HA:
+#    Automatic             on = control, off = manual
+#    Fan …                 slider per channel; moving one turns
+#                          automatic off. In automatic they follow the actual value.
+#    Fan Limit             physical upper limit for all three channels (30–100 %,
+#                          default 70 %): up to 10 % unchanged, 100 % → limit,
+#                          linear in between; applies to automatic, fail-safe and
+#                          manual. Fan test: test PWM at most = limit.
+#    … Speed               measured speed
+#    Start Fan Test
+#
+#  Fan test (after every boot and by button): all three channels at srv_test_pwm
+#  for srv_test_duration_ms (23 s), then check the mean of the rpm readings per
+#  channel from srv_test_from_ms on (13 s = 8 s settling + 5 s window; always 2
+#  readings). Always automatic afterwards.
+#
+#  Operating state (log only, internal): Starting · Fan test running · Off · Single fan ·
+#    All fans · Manual · Fail-Safe 100 %
+#  Fault (on/off, diagnostic) = any problem; description in "Fault Status"
+#  (diagnostic, else "OK"), short and grouped by kind, max. 250 characters:
+#    Probe Top + Mid missing · Fan test failed: Bottom (1720 rpm) ·
+#    Not spinning: Top Group · Probe Bottom missing
+#  Fail-safe (all three channels 100 %, no ramp) only in automatic and only when:
+#    - both inside probes without reading (from 30 s after boot)
+#    - fan test of a channel failed (kept until the next test)
+#    - a channel: setpoint ≥ start PWM, but no rpm for srv_norpm_ms
+#  A single missing probe is a fault, but control continues.
+#  In manual mode the slider values always apply. Details (expected and
+#  measured rpm) are in the log.
+# =============================================================================
+
+substitutions:
+  # Calibration offsets of the probes in K (added to the reading).
+  # Default 0; the main YAML sets the values from the calibration.
+  offset_bottom: "0.0"
+  offset_top: "0.0"
+  offset_mid: "0.0"
+  # Fan test / monitoring – the main YAML overrides them for its fans
+  srv_test_pwm: "50"
+  srv_test_rpm_min: "300"
+  srv_test_rpm_max: "3000"
+  srv_test_duration_ms: "23000"   # 13 s + 2 × 5 s window
+  srv_test_from_ms: "13000"      # 8 s settling + 5 s window (= rpm update_interval)
+  srv_norpm_ms: "20000"
+  # Fixed control parameters (not in HA). Arctic P14 Pro PST: starts from 8 %,
+  # stops ≤ 4–6 % → start PWM 10 %
+  srv_start_pwm: "10.0"      # single fan from T1; threshold of rpm monitoring
+  srv_all_min_on_s: "300"    # minimum time in "all"
+  srv_ramp_up: "2.0"         # ramp up %/s
+  srv_ramp_down: "0.5"       # ramp down %/s
+
+globals:
+  - { id: bottom_last_ms,      type: uint32_t, initial_value: "0" }
+  - { id: top_last_ms, type: uint32_t, initial_value: "0" }
+  - { id: mid_last_ms,     type: uint32_t, initial_value: "0" }
+  - { id: srv_s2,            type: bool,     initial_value: "false" }
+  - { id: srv_s3,            type: bool,     initial_value: "false" }
+  - { id: srv_s3_since,      type: uint32_t, initial_value: "0" }
+  # Automatic active, but fault or no inside probe → everything 100 %
+  - { id: srv_failsafe,      type: bool,     initial_value: "false" }
+  # Combined fault for LED and HA
+  - { id: srv_error,         type: bool,     initial_value: "false" }
+  # Any problem (also without fail-safe, e.g. one probe missing) → "Fault", LED
+  - { id: srv_problem,       type: bool,     initial_value: "false" }
+  # Actual outputs (after ramp)
+  - { id: top_group_cur,       type: float,    initial_value: "0" }
+  - { id: top_single_cur,        type: float,    initial_value: "0" }
+  - { id: bottom_cur,         type: float,    initial_value: "0" }
+  # Manual setpoints, survive restarts
+  - { id: top_group_man,       type: float,    initial_value: "0", restore_value: true }
+  - { id: top_single_man,        type: float,    initial_value: "0", restore_value: true }
+  - { id: bottom_man,         type: float,    initial_value: "0", restore_value: true }
+  # Fan test: starts automatically after every boot
+  - { id: srv_test_active,   type: bool,     initial_value: "true" }
+  - { id: srv_test_start,    type: uint32_t, initial_value: "0" }
+  # Sum/count of the valid rpm readings in the test window per channel
+  - { id: top_group_test_sum,  type: float,    initial_value: "0" }
+  - { id: top_group_test_n,    type: int,      initial_value: "0" }
+  - { id: top_single_test_sum,   type: float,    initial_value: "0" }
+  - { id: top_single_test_n,     type: int,      initial_value: "0" }
+  - { id: bottom_test_sum,    type: float,    initial_value: "0" }
+  - { id: bottom_test_n,      type: int,      initial_value: "0" }
+
+output:
+  # 25 kHz, inverted because of the 2N7000
+  - { platform: ledc, id: top_group_pwm, pin: GPIO26, frequency: 25000Hz, inverted: true }
+  - { platform: ledc, id: top_single_pwm,  pin: GPIO25, frequency: 25000Hz, inverted: true }
+  - { platform: ledc, id: bottom_pwm,   pin: GPIO33, frequency: 25000Hz, inverted: true }
+
+fan:
+  # Internal: controlled in HA via the "Fan …" sliders
+  - { platform: speed, output: top_group_pwm, name: "Cabinet top group", id: fan_top_group, internal: true }
+  - { platform: speed, output: top_single_pwm,  name: "Cabinet top single",  id: fan_top_single,  internal: true }
+  - { platform: speed, output: bottom_pwm,   name: "Cabinet bottom",        id: fan_bottom,   internal: true }
+
+sensor:
+  # ===== Probes =====
+  - platform: dallas_temp
+    name: "Temperature Bottom (Room)"
+    web_server: { sorting_weight: 30 }
+    id: temp_bottom
+    address: ${addr_bottom}
+    update_interval: 10s
+    filters:
+      - offset: ${offset_bottom}   # calibration
+    on_value:
+      then:
+        - lambda: if (!isnan(x)) id(bottom_last_ms) = millis();
+  - platform: dallas_temp
+    name: "Temperature Top"
+    web_server: { sorting_weight: 10 }
+    id: temp_top
+    address: ${addr_top}
+    update_interval: 10s
+    filters:
+      - offset: ${offset_top}   # calibration
+    on_value:
+      then:
+        - lambda: if (!isnan(x)) id(top_last_ms) = millis();
+  - platform: dallas_temp
+    name: "Temperature Mid"
+    web_server: { sorting_weight: 20 }
+    id: temp_mid
+    address: ${addr_mid}
+    update_interval: 10s
+    filters:
+      - offset: ${offset_mid}   # calibration
+    on_value:
+      then:
+        - lambda: if (!isnan(x)) id(mid_last_ms) = millis();
+
+  # ===== Speed (only one tach connected per channel, 2 pulses/revolution) =====
+  - platform: pulse_counter
+    pin: { number: GPIO36, mode: { input: true } }
+    name: "Fan Top Group Speed"
+    web_server: { sorting_weight: 70 }
+    id: rpm_top_group
+    unit_of_measurement: "RPM"
+    accuracy_decimals: 0
+    update_interval: 5s   # = window in srv_test_from_ms
+    filters: [multiply: 0.5]
+    on_value:
+      then:
+        - lambda: |-
+            if (id(srv_test_active) &&
+                fanctl::test_sample_ok(id(srv_test_start), millis(), ${srv_test_from_ms}, ${srv_test_duration_ms}))
+              fanctl::test_sample_add(id(top_group_test_sum), id(top_group_test_n), x);
+  - platform: pulse_counter
+    pin: { number: GPIO39, mode: { input: true } }
+    name: "Fan Top Single Speed"
+    web_server: { sorting_weight: 60 }
+    id: rpm_top_single
+    unit_of_measurement: "RPM"
+    accuracy_decimals: 0
+    update_interval: 5s   # = window in srv_test_from_ms
+    filters: [multiply: 0.5]
+    on_value:
+      then:
+        - lambda: |-
+            if (id(srv_test_active) &&
+                fanctl::test_sample_ok(id(srv_test_start), millis(), ${srv_test_from_ms}, ${srv_test_duration_ms}))
+              fanctl::test_sample_add(id(top_single_test_sum), id(top_single_test_n), x);
+  - platform: pulse_counter
+    pin: { number: GPIO34, mode: { input: true } }
+    name: "Fan Bottom Speed"
+    web_server: { sorting_weight: 50 }
+    id: rpm_bottom
+    unit_of_measurement: "RPM"
+    accuracy_decimals: 0
+    update_interval: 5s   # = window in srv_test_from_ms
+    filters: [multiply: 0.5]
+    on_value:
+      then:
+        - lambda: |-
+            if (id(srv_test_active) &&
+                fanctl::test_sample_ok(id(srv_test_start), millis(), ${srv_test_from_ms}, ${srv_test_duration_ms}))
+              fanctl::test_sample_add(id(bottom_test_sum), id(bottom_test_n), x);
+
+binary_sensor:
+  - platform: template
+    name: "Fault"
+    web_server: { sorting_weight: 90 }
+    device_class: problem
+    entity_category: diagnostic
+    lambda: return id(srv_problem);
+
+text_sensor:
+  - platform: template
+    name: "Status"
+    id: server_status
+    internal: true   # operating state only in the log; Fehler + Fehlerstatus suffice in HA
+    icon: mdi:stairs
+    update_interval: never
+  - platform: template
+    name: "Fault Status"
+    web_server: { sorting_weight: 95 }
+    id: server_fault_text
+    icon: mdi:alert-circle-outline
+    entity_category: diagnostic
+    update_interval: never
+
+button:
+  - platform: template
+    name: "Start Fan Test"
+    web_server: { sorting_weight: 140 }
+    icon: mdi:fan-alert
+    on_press:
+      - lambda: |-
+          id(srv_test_start) = 0;
+          id(srv_test_active) = true;
+
+number:
+  # ===== Manual sliders (moving one → automatic off) =====
+  - platform: template
+    name: "Fan Top Group"
+    web_server: { sorting_weight: 130 }
+    id: man_top_group
+    icon: mdi:fan
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 100
+    step: 1
+    mode: slider
+    optimistic: true
+    set_action:
+      - if:
+          condition: { switch.is_on: server_auto }
+          then: [switch.turn_off: server_auto]
+      - lambda: id(top_group_man) = x;
+  - platform: template
+    name: "Fan Top Single"
+    web_server: { sorting_weight: 120 }
+    id: man_top_single
+    icon: mdi:fan
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 100
+    step: 1
+    mode: slider
+    optimistic: true
+    set_action:
+      - if:
+          condition: { switch.is_on: server_auto }
+          then: [switch.turn_off: server_auto]
+      - lambda: id(top_single_man) = x;
+  - platform: template
+    name: "Fan Bottom"
+    web_server: { sorting_weight: 110 }
+    id: man_bottom
+    icon: mdi:fan
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 100
+    step: 1
+    mode: slider
+    optimistic: true
+    set_action:
+      - if:
+          condition: { switch.is_on: server_auto }
+          then: [switch.turn_off: server_auto]
+      - lambda: id(bottom_man) = x;
+
+  # ===== Temperature points (HA: device → configuration) =====
+  - platform: template
+    name: "T1 - Fan On"
+    web_server: { sorting_weight: 150 }
+    id: srv_t_on
+    entity_category: config
+    icon: mdi:thermometer-chevron-up
+    unit_of_measurement: "°C"
+    min_value: 15
+    max_value: 60
+    step: 0.5
+    initial_value: 28
+    restore_value: true
+    optimistic: true
+    mode: box
+  - platform: template
+    name: "T2 - Switch Fans"
+    web_server: { sorting_weight: 160 }
+    id: srv_t_all
+    entity_category: config
+    icon: mdi:thermometer
+    unit_of_measurement: "°C"
+    min_value: 15
+    max_value: 70
+    step: 0.5
+    initial_value: 32
+    restore_value: true
+    optimistic: true
+    mode: box
+  - platform: template
+    name: "T2 - Single Fan Max"
+    web_server: { sorting_weight: 163 }
+    id: srv_single_max
+    entity_category: config
+    icon: mdi:fan-speed-2
+    unit_of_measurement: "%"
+    min_value: 10      # P14 Pro start threshold (8 %) + margin
+    max_value: 100
+    step: 1
+    initial_value: 40
+    restore_value: true
+    optimistic: true
+    mode: box
+  - platform: template
+    name: "T2 - All Fans Start"
+    web_server: { sorting_weight: 162 }
+    id: srv_all_min
+    entity_category: config
+    icon: mdi:fan-speed-1
+    unit_of_measurement: "%"
+    min_value: 10      # P14 Pro start threshold (8 %) + margin
+    max_value: 100
+    step: 1
+    initial_value: 10
+    restore_value: true
+    optimistic: true
+    mode: box
+  - platform: template
+    name: "T3 - Fans Full"
+    web_server: { sorting_weight: 170 }
+    id: srv_t_full
+    entity_category: config
+    icon: mdi:thermometer-high
+    unit_of_measurement: "°C"
+    min_value: 20
+    max_value: 80
+    step: 0.5
+    initial_value: 45
+    restore_value: true
+    optimistic: true
+    mode: box
+  - platform: template
+    name: "Hysteresis"
+    web_server: { sorting_weight: 180 }
+    id: srv_hyst
+    entity_category: config
+    icon: mdi:arrow-expand-vertical
+    unit_of_measurement: "K"
+    min_value: 0.5
+    max_value: 10
+    step: 0.5
+    initial_value: 3
+    restore_value: true
+    optimistic: true
+    mode: box
+  - platform: template
+    name: "Fan Limit"
+    web_server: { sorting_weight: 190 }
+    id: srv_limit
+    entity_category: config
+    icon: mdi:fan-speed-3
+    unit_of_measurement: "%"
+    min_value: 30      # below this, cooling would be practically off
+    max_value: 100
+    step: 5
+    initial_value: 70
+    restore_value: true
+    optimistic: true
+    mode: box
+
+
+switch:
+  - platform: template
+    name: "Automatic"
+    web_server: { sorting_weight: 100 }
+    id: server_auto
+    icon: mdi:fan-auto
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    turn_on_action:
+      - script.execute: sync_led
+    turn_off_action:
+      # Switch to manual: take over the current speeds (no jump)
+      - lambda: |-
+          id(top_group_man) = std::round(id(top_group_cur));
+          id(top_single_man) = std::round(id(top_single_cur));
+          id(bottom_man) = std::round(id(bottom_cur));
+      - script.execute: sync_led
+
+# ===== Control tick =====
+interval:
+  - interval: 1s
+    then:
+      - lambda: |-
+          const uint32_t now = millis();
+          auto valid = [now](esphome::sensor::Sensor *s, uint32_t last) -> float {
+            if (!s->has_state() || isnan(s->state) || (now - last) > ${sensor_timeout_ms}) return NAN;
+            return s->state;
+          };
+          const float t_bottom = valid(id(temp_bottom), id(bottom_last_ms));
+          const float t_top = valid(id(temp_top), id(top_last_ms));
+          const float t_mid  = valid(id(temp_mid), id(mid_last_ms));
+          const float t_inside = fanctl::fuse_max(t_top, t_mid);
+
+          // Channels: 0 top group, 1 top single, 2 bottom
+          esphome::sensor::Sensor *rpm_s[3] = {id(rpm_top_group), id(rpm_top_single), id(rpm_bottom)};
+          float *cur[3] = {&id(top_group_cur), &id(top_single_cur), &id(bottom_cur)};
+          float *man[3] = {&id(top_group_man), &id(top_single_man), &id(bottom_man)};
+          const char *kname[3] = {"Top Group", "Top Single", "Bottom"};
+          float *tsum[3] = {&id(top_group_test_sum), &id(top_single_test_sum), &id(bottom_test_sum)};
+          int *tn[3] = {&id(top_group_test_n), &id(top_single_test_n), &id(bottom_test_n)};
+          const float start_pwm = ${srv_start_pwm};
+          float rpm[3];
+          for (int i = 0; i < 3; i++) rpm[i] = rpm_s[i]->has_state() ? rpm_s[i]->state : NAN;
+          // Test/rpm monitoring per channel. Static instead of globals:, because
+          // ESPHome declares globals before common/fanctl.h.
+          static fanctl::ServerChecks srv_checks;
+          auto &chk = srv_checks.ch;
+
+          // ---- Faults first (based on the setpoint of the last tick) ----
+          bool any_test_failed = false, any_norpm = false;
+          for (int i = 0; i < 3; i++) {
+            const bool should_spin = !id(srv_test_active) && *cur[i] >= start_pwm;
+            fanctl::fan_norpm_update(chk[i], should_spin, rpm[i], now, ${srv_norpm_ms});
+            any_test_failed |= chk[i].test_failed;
+            any_norpm |= chk[i].norpm;
+          }
+          const bool starting = now <= 30000;   // 30 s until the probes have been read
+          const bool e_inside = isnan(t_inside) && !starting;
+          id(srv_error) = e_inside || any_test_failed || any_norpm;
+
+          // Fehlerstatus: short, grouped by kind (details in the log)
+          std::vector<std::string> missing, test_bad, not_spinning, parts;
+          if (!starting) {
+            if (isnan(t_top)) missing.push_back("Top");
+            if (isnan(t_mid))  missing.push_back("Mid");
+            if (isnan(t_bottom)) missing.push_back("Bottom");
+          }
+          for (int i = 0; i < 3; i++) {
+            if (chk[i].test_failed) {
+              char b[48];
+              snprintf(b, sizeof(b), "%s (%.0f rpm)", kname[i], chk[i].test_rpm);
+              test_bad.push_back(b);
+            }
+            // "Not spinning" only if the test does not already report it (both = 0 rpm)
+            if (chk[i].norpm && !chk[i].test_failed) not_spinning.push_back(kname[i]);
+          }
+          if (!missing.empty())
+            parts.push_back("Probe " + fanctl::join(missing, " + ") + (missing.size() > 1 ? " missing" : " missing"));
+          if (!test_bad.empty()) parts.push_back("Fan test failed: " + fanctl::join(test_bad, ", "));
+          if (!not_spinning.empty()) parts.push_back("Not spinning: " + fanctl::join(not_spinning, ", "));
+          std::string reason = fanctl::limit_utf8(fanctl::join(parts, " · "), 250);
+          id(srv_problem) = !reason.empty();
+          if (reason.empty()) reason = "OK";
+
+          // ---- Demand ----
+          fanctl::RackParams rp;
+          rp.t_on = id(srv_t_on).state;
+          rp.t_all = id(srv_t_all).state;
+          rp.t_full = id(srv_t_full).state;
+          rp.hyst = id(srv_hyst).state;
+          rp.single_min = ${srv_start_pwm};
+          rp.single_max = id(srv_single_max).state;
+          rp.all_min = id(srv_all_min).state;
+          rp.all_min_on_ms = ${srv_all_min_on_s} * 1000UL;
+
+          // ---- Control ----
+          float target[3];
+          std::string s;
+          const float limit = id(srv_limit).state;
+          const fanctl::TestPlan tp = fanctl::test_plan(${srv_test_pwm}, ${srv_test_rpm_min},
+                                                        ${srv_test_rpm_max}, limit);
+          if (id(srv_test_active)) {
+            if (id(srv_test_start) == 0) {
+              id(srv_test_start) = now ? now : 1;
+              for (int i = 0; i < 3; i++) { *tsum[i] = 0; *tn[i] = 0; }
+              ESP_LOGI("server", "Fan test started: %.0f %% for %d s", tp.pwm, ${srv_test_duration_ms} / 1000);
+            }
+            for (int i = 0; i < 3; i++) { target[i] = ${srv_test_pwm}; *cur[i] = target[i]; }
+            s = "Fan test running";
+            if (now - id(srv_test_start) >= ${srv_test_duration_ms}) {
+              for (int i = 0; i < 3; i++) {
+                // Mean of the readings taken fully at test PWM
+                const float t_rpm = fanctl::test_mean(*tsum[i], *tn[i]);
+                if (fanctl::fan_test_eval(chk[i], t_rpm, tp.rpm_min, tp.rpm_max))
+                  ESP_LOGI("server", "Fan test %s OK: %.0f rpm (mean of %d readings)",
+                           kname[i], chk[i].test_rpm, *tn[i]);
+                else
+                  ESP_LOGW("server", "Fan test %s FAILED: %.0f rpm (expected %.0f–%.0f)",
+                           kname[i], chk[i].test_rpm, tp.rpm_min, tp.rpm_max);
+              }
+              id(srv_test_active) = false;
+              // After the test always back to automatic
+              if (!id(server_auto).state) id(server_auto).turn_on();
+            }
+          } else if (!id(server_auto).state) {
+            // Manual: slider values always apply – even with a fault (only LED/flag report it)
+            for (int i = 0; i < 3; i++) { target[i] = *man[i]; *cur[i] = target[i]; }
+            s = "Manual";
+          } else if (id(srv_error) || isnan(t_inside)) {
+            // Automatic with fault (or probe without value yet) → everything 100 %, no ramp
+            for (int i = 0; i < 3; i++) { target[i] = 100.0f; *cur[i] = 100.0f; }
+            s = id(srv_error) ? "Fail-Safe 100 %" : "Starting";
+          } else {
+            fanctl::RackState st;
+            st.single = id(srv_s2);
+            st.all = id(srv_s3);
+            st.all_since_ms = id(srv_s3_since);
+            const fanctl::RackTargets tg = fanctl::rack_targets(t_inside, rp, st, now);
+            id(srv_s2) = st.single;
+            id(srv_s3) = st.all;
+            id(srv_s3_since) = st.all_since_ms;
+
+            target[0] = tg.top_group; target[1] = tg.top_single; target[2] = tg.bottom;
+            const float up = ${srv_ramp_up}, down = ${srv_ramp_down};
+            for (int i = 0; i < 3; i++) *cur[i] = fanctl::ramp(*cur[i], target[i], up, down, 1.0f);
+            s = tg.stage == 3 ? "All fans" : (tg.stage == 2 ? "Single fan" : "Off");
+          }
+          id(srv_failsafe) = id(server_auto).state && !id(srv_test_active) && (id(srv_error) || isnan(t_inside));
+
+          // ---- Outputs and display ----
+          // Test PWM during the test, else mapped through the fan limit
+          float phys[3];
+          for (int i = 0; i < 3; i++)
+            phys[i] = id(srv_test_active) ? tp.pwm : fanctl::limit_map(*cur[i], limit);
+          fanctl::apply_fan(id(fan_top_group), phys[0]);
+          fanctl::apply_fan(id(fan_top_single),  phys[1]);
+          fanctl::apply_fan(id(fan_bottom),   phys[2]);
+
+          esphome::template_::TemplateNumber *man_n[3] = {id(man_top_group), id(man_top_single), id(man_bottom)};
+          for (int i = 0; i < 3; i++) {
+            // Sliders follow the actual value → no jump when switching to manual
+            const float r = std::round(*cur[i]);
+            if (!man_n[i]->has_state() || man_n[i]->state != r) man_n[i]->publish_state(r);
+          }
+
+          if (id(server_fault_text).state != reason) {
+            if (reason != "OK") ESP_LOGW("server", "Fault: %s", reason.c_str());
+            id(server_fault_text).publish_state(reason);
+          }
+          if (id(server_status).state != s) {
+            ESP_LOGI("server", "%s (T_innen=%.1f°C, T_unten=%.1f°C, PWM V/E/B %.0f/%.0f/%.0f %%)",
+                     s.c_str(), t_inside, t_bottom, phys[0], phys[1], phys[2]);
+            id(server_status).publish_state(s);
+          }

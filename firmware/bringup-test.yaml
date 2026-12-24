@@ -1,0 +1,306 @@
+# =============================================================================
+#  Bring-up test – without Home Assistant, without automatic control
+#
+#  Use in the browser:  http://fan-bringup.local  (or the IP from the log)
+#    Fans              per channel a slider 0–100 % + rpm next to it,
+#                      buttons "All fans 0 %" / "All fans 100 %"
+#    Temperature probes  bus is scanned every 5 s; per probe found
+#                      ROM ID + current temperature (warm a probe by hand →
+#                      you see at once which one it is)
+#    System            yellow LED, button SW1, Wi-Fi, restart
+#
+#  Flash (12 V OFF, USB only):
+#    cd firmware && esphome run bringup-test.yaml --device /dev/cu.usbserial-…
+#  Fan tests: USB off, 12 V on – control via Wi-Fi.
+#  Needs in secrets.yaml only: wifi_ssid, wifi_password, wifi_fallback_password
+#
+#  Note: PWM is inverted (2N7000). While the ESP boots, connected fans run
+#  at 100 % – that is correct. 0 % after boot.
+# =============================================================================
+
+# Name/title can be overridden per board, e.g. a second board:
+#   esphome -s name board2 -s friendly_name "Board 2" run bringup-test.yaml
+substitutions:
+  name: fan-bringup
+  friendly_name: Fan Bring-up
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  on_boot:
+    priority: -100
+    then:
+      - output.set_level: { id: k1_pwm, level: 0% }
+      - output.set_level: { id: k2_pwm, level: 0% }
+      - output.set_level: { id: k3_pwm, level: 0% }
+      - output.set_level: { id: k4_pwm, level: 0% }
+
+esp32:
+  board: esp32dev
+  framework:
+    type: arduino
+
+logger:
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "Fan Bringup"
+    password: !secret wifi_fallback_password
+
+captive_portal:
+
+ota:
+  - platform: esphome
+
+web_server:
+  port: 80
+  version: 3
+  # Build the UI into the firmware instead of loading the latest version from
+  # the internet – otherwise it may not match the ESPHome version (controls
+  # missing) and needs internet access.
+  local: true
+  log: true
+  sorting_groups:
+    - { id: grp_fans,  name: "Fans",             sorting_weight: 10 }
+    - { id: grp_temps, name: "Temperature probes", sorting_weight: 20 }
+    - { id: grp_sys,   name: "System",           sorting_weight: 30 }
+
+one_wire:
+  - platform: gpio
+    id: ow_bus
+    pin: GPIO23
+
+i2c:
+  sda: GPIO21
+  scl: GPIO22
+  scan: true
+
+globals:
+  - { id: ow_last_list, type: std::string, initial_value: '""' }
+
+# ============================== Fans ========================================
+output:
+  # 25 kHz, inverted because of the 2N7000
+  - { platform: ledc, id: k1_pwm, pin: GPIO32, frequency: 25000Hz, inverted: true }
+  - { platform: ledc, id: k2_pwm, pin: GPIO33, frequency: 25000Hz, inverted: true }
+  - { platform: ledc, id: k3_pwm, pin: GPIO25, frequency: 25000Hz, inverted: true }
+  - { platform: ledc, id: k4_pwm, pin: GPIO26, frequency: 25000Hz, inverted: true }
+  - { platform: gpio, id: led_out, pin: GPIO2 }
+
+number:
+  - platform: template
+    name: "K1 (J3) Inverter"
+    id: k1_level
+    icon: mdi:fan
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 100
+    step: 1
+    mode: slider
+    initial_value: 0
+    optimistic: true
+    set_action:
+      - output.set_level: { id: k1_pwm, level: !lambda "return x / 100.0f;" }
+    web_server: { sorting_group_id: grp_fans, sorting_weight: 10 }
+  - platform: template
+    name: "K2 (J4) Server bottom"
+    id: k2_level
+    icon: mdi:fan
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 100
+    step: 1
+    mode: slider
+    initial_value: 0
+    optimistic: true
+    set_action:
+      - output.set_level: { id: k2_pwm, level: !lambda "return x / 100.0f;" }
+    web_server: { sorting_group_id: grp_fans, sorting_weight: 20 }
+  - platform: template
+    name: "K3 (J5) Server top single"
+    id: k3_level
+    icon: mdi:fan
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 100
+    step: 1
+    mode: slider
+    initial_value: 0
+    optimistic: true
+    set_action:
+      - output.set_level: { id: k3_pwm, level: !lambda "return x / 100.0f;" }
+    web_server: { sorting_group_id: grp_fans, sorting_weight: 30 }
+  - platform: template
+    name: "K4 (J6) Server top group"
+    id: k4_level
+    icon: mdi:fan
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 100
+    step: 1
+    mode: slider
+    initial_value: 0
+    optimistic: true
+    set_action:
+      - output.set_level: { id: k4_pwm, level: !lambda "return x / 100.0f;" }
+    web_server: { sorting_group_id: grp_fans, sorting_weight: 40 }
+
+sensor:
+  # rpm right below the matching slider (2 pulses/revolution)
+  - platform: pulse_counter
+    pin: { number: GPIO35, mode: { input: true } }
+    name: "K1 (J3) Speed"
+    unit_of_measurement: "RPM"
+    accuracy_decimals: 0
+    update_interval: 2s
+    filters: [multiply: 0.5]
+    web_server: { sorting_group_id: grp_fans, sorting_weight: 11 }
+  - platform: pulse_counter
+    pin: { number: GPIO34, mode: { input: true } }
+    name: "K2 (J4) Speed"
+    unit_of_measurement: "RPM"
+    accuracy_decimals: 0
+    update_interval: 2s
+    filters: [multiply: 0.5]
+    web_server: { sorting_group_id: grp_fans, sorting_weight: 21 }
+  - platform: pulse_counter
+    pin: { number: GPIO39, mode: { input: true } }
+    name: "K3 (J5) Speed"
+    unit_of_measurement: "RPM"
+    accuracy_decimals: 0
+    update_interval: 2s
+    filters: [multiply: 0.5]
+    web_server: { sorting_group_id: grp_fans, sorting_weight: 31 }
+  - platform: pulse_counter
+    pin: { number: GPIO36, mode: { input: true } }
+    name: "K4 (J6) Speed"
+    unit_of_measurement: "RPM"
+    accuracy_decimals: 0
+    update_interval: 2s
+    filters: [multiply: 0.5]
+    web_server: { sorting_group_id: grp_fans, sorting_weight: 41 }
+
+  - platform: template
+    name: "Probes on the bus"
+    id: ow_count
+    icon: mdi:counter
+    accuracy_decimals: 0
+    update_interval: never
+    web_server: { sorting_group_id: grp_temps, sorting_weight: 1 }
+
+  - platform: wifi_signal
+    name: "Wi-Fi signal"
+    update_interval: 30s
+    web_server: { sorting_group_id: grp_sys, sorting_weight: 30 }
+
+button:
+  - platform: template
+    name: "All fans 0 %"
+    icon: mdi:fan-off
+    on_press:
+      - number.set: { id: k1_level, value: 0 }
+      - number.set: { id: k2_level, value: 0 }
+      - number.set: { id: k3_level, value: 0 }
+      - number.set: { id: k4_level, value: 0 }
+    web_server: { sorting_group_id: grp_fans, sorting_weight: 90 }
+  - platform: template
+    name: "All fans 100 %"
+    icon: mdi:fan-plus
+    on_press:
+      - number.set: { id: k1_level, value: 100 }
+      - number.set: { id: k2_level, value: 100 }
+      - number.set: { id: k3_level, value: 100 }
+      - number.set: { id: k4_level, value: 100 }
+    web_server: { sorting_group_id: grp_fans, sorting_weight: 91 }
+  - platform: restart
+    name: "Restart"
+    web_server: { sorting_group_id: grp_sys, sorting_weight: 90 }
+
+# =========================== Temperature probes =============================
+# Probe 1..4 = order of the ROM IDs on the bus, NOT the terminal
+# (J8..J11 are in parallel). The ID is exactly the value for addr_* in the
+# real firmware.
+text_sensor:
+  - { platform: template, name: "Probe 1", id: ow_1, icon: mdi:thermometer, update_interval: never,
+      web_server: { sorting_group_id: grp_temps, sorting_weight: 10 } }
+  - { platform: template, name: "Probe 2", id: ow_2, icon: mdi:thermometer, update_interval: never,
+      web_server: { sorting_group_id: grp_temps, sorting_weight: 20 } }
+  - { platform: template, name: "Probe 3", id: ow_3, icon: mdi:thermometer, update_interval: never,
+      web_server: { sorting_group_id: grp_temps, sorting_weight: 30 } }
+  - { platform: template, name: "Probe 4", id: ow_4, icon: mdi:thermometer, update_interval: never,
+      web_server: { sorting_group_id: grp_temps, sorting_weight: 40 } }
+  - platform: wifi_info
+    ip_address:
+      name: "IP address"
+      web_server: { sorting_group_id: grp_sys, sorting_weight: 40 }
+
+interval:
+  - interval: 5s
+    then:
+      # 1) scan the bus and start a conversion on all probes
+      - lambda: |-
+          id(ow_bus)->search();
+          for (auto a : id(ow_bus)->get_devices()) {
+            if (id(ow_bus)->select(a)) id(ow_bus)->write8(0x44);  // Convert T
+          }
+      # 2) 12-bit conversion takes max. 750 ms
+      - delay: 800ms
+      # 3) read and show the values
+      - lambda: |-
+          const auto &devs = id(ow_bus)->get_devices();
+          esphome::text_sensor::TextSensor *rows[4] = {id(ow_1), id(ow_2), id(ow_3), id(ow_4)};
+          std::string list;
+          for (size_t i = 0; i < 4; i++) {
+            std::string line = "–";
+            if (i < devs.size()) {
+              const uint64_t a = devs[i];
+              const uint8_t family = a & 0xFF;
+              char id_txt[24];
+              snprintf(id_txt, sizeof(id_txt), "0x%016llX", (unsigned long long) a);
+              list += id_txt;
+              list += " ";
+              uint8_t sp[9];
+              bool ok = id(ow_bus)->select(a);
+              if (ok) {
+                id(ow_bus)->write8(0xBE);  // Read Scratchpad
+                for (auto &b : sp) b = id(ow_bus)->read8();
+                ok = esphome::crc8(sp, 8) == sp[8];
+              }
+              char buf[64];
+              if (!ok) {
+                snprintf(buf, sizeof(buf), "%s · read error", id_txt);
+              } else {
+                int16_t raw = (int16_t) ((sp[1] << 8) | sp[0]);
+                float t = (family == 0x10) ? raw / 2.0f : raw / 16.0f;  // DS18S20 : DS18B20
+                snprintf(buf, sizeof(buf), "%s · %.2f °C", id_txt, t);
+              }
+              line = buf;
+            }
+            if (rows[i]->state != line) rows[i]->publish_state(line);
+          }
+          if (devs.size() > 4) ESP_LOGW("bringup", "%u probes found – only 4 are shown", (unsigned) devs.size());
+          if (id(ow_count)->state != (float) devs.size()) id(ow_count)->publish_state(devs.size());
+          if (list != id(ow_last_list)) {
+            id(ow_last_list) = list;
+            ESP_LOGI("bringup", "1-Wire: %u probes: %s", (unsigned) devs.size(), list.c_str());
+          }
+
+# =============================== System =====================================
+light:
+  - platform: binary
+    name: "Yellow LED (D3)"
+    output: led_out
+    web_server: { sorting_group_id: grp_sys, sorting_weight: 10 }
+
+binary_sensor:
+  - platform: gpio
+    name: "Button SW1"
+    pin:
+      number: GPIO0
+      mode:
+        input: true
+        pullup: true
+      inverted: true
+    web_server: { sorting_group_id: grp_sys, sorting_weight: 20 }

@@ -1,0 +1,49 @@
+# =============================================================================
+#  Assigns the entities of ONE PV channel (common/pv-channel.yaml with vars k)
+#  to an ESPHome sub-device and a web UI group (V3).
+#
+#  Include once per channel, AFTER the matching pv-channel package:
+#    roof_dev: !include { file: common/pv-subdevice.yaml,
+#                         vars: { k: roof, dev: dev_roof, grp: grp_roof } }
+#  dev / grp are defined in the main YAML (esphome: devices / web_server: sorting_groups).
+# =============================================================================
+
+sensor:
+  - id: !extend temp_${k}
+    device_id: ${dev}
+    web_server: { sorting_group_id: "${grp}", sorting_weight: 10 }
+  - id: !extend ${k}_rpm
+    device_id: ${dev}
+    web_server: { sorting_group_id: "${grp}", sorting_weight: 20 }
+binary_sensor:
+  - id: !extend ${k}_fault
+    device_id: ${dev}
+    web_server: { sorting_group_id: "${grp}", sorting_weight: 40 }
+text_sensor:
+  - id: !extend ${k}_fault_text
+    device_id: ${dev}
+    web_server: { sorting_group_id: "${grp}", sorting_weight: 45 }
+button:
+  - id: !extend ${k}_test_button
+    device_id: ${dev}
+    web_server: { sorting_group_id: "${grp}", sorting_weight: 70 }
+number:
+  - id: !extend ${k}_manual
+    device_id: ${dev}
+    web_server: { sorting_group_id: "${grp}", sorting_weight: 60 }
+  - id: !extend ${k}_t_on
+    device_id: ${dev}
+    web_server: { sorting_group_id: "${grp}", sorting_weight: 80 }
+  - id: !extend ${k}_t_full
+    device_id: ${dev}
+    web_server: { sorting_group_id: "${grp}", sorting_weight: 90 }
+  - id: !extend ${k}_hyst
+    device_id: ${dev}
+    web_server: { sorting_group_id: "${grp}", sorting_weight: 100 }
+  - id: !extend ${k}_limit
+    device_id: ${dev}
+    web_server: { sorting_group_id: "${grp}", sorting_weight: 110 }
+switch:
+  - id: !extend ${k}_auto
+    device_id: ${dev}
+    web_server: { sorting_group_id: "${grp}", sorting_weight: 50 }

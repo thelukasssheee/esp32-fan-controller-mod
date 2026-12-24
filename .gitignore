@@ -1,0 +1,14 @@
+# Secrets and ESPHome build
+secrets.yaml
+.esphome/
+
+# KiCad: local history, locks, backups
+.history/
+*.lck
+*-backups/
+fp-info-cache
+*.kicad_prl
+
+# System
+.DS_Store
+__pycache__/
